@@ -1,0 +1,384 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Displacement Scroll Effect</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+
+    body {
+      background: #f5f0eb;
+      font-family: Georgia, serif;
+      color: #1a1a1a;
+      overflow-x: hidden;
+    }
+
+    /* ── Sección superior de prueba ── */
+    .section-top {
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: #1a1a1a;
+      color: #fff;
+      text-align: center;
+      padding: 4rem 2rem;
+    }
+
+    /* ── Contenedor del efecto ──
+       position: relative + overflow: hidden lo aisla de la página.
+       La altura define cuánto scroll tiene el efecto. */
+    .effect-wrapper {
+      position: relative;
+      height: 100vh;
+      overflow: hidden;
+    }
+
+    /* Canvas sticky — se queda visible mientras dura el scroll del wrapper */
+    .effect-sticky {
+      position: sticky;
+      top: 0;
+      width: 100%;
+      height: 100vh;
+      overflow: hidden;
+    }
+
+    #webgl {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+    }
+
+    /* ── Sección inferior de prueba ── */
+    .section-bottom {
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: #e8e0d4;
+      text-align: center;
+      padding: 4rem 2rem;
+    }
+
+    h1, h2 { font-weight: 400; font-size: clamp(1.8rem, 4vw, 3rem); margin-bottom: 1rem; }
+    p      { font-size: 1rem; opacity: 0.6; letter-spacing: 0.05em; }
+
+    /* Debug */
+    #debug {
+      position: fixed;
+      bottom: 1rem;
+      right: 1rem;
+      background: rgba(0,0,0,0.7);
+      color: #aaa;
+      font: 11px/1.7 monospace;
+      padding: 6px 10px;
+      border-radius: 4px;
+      z-index: 100;
+    }
+  </style>
+</head>
+<body>
+
+  <!-- Sección superior -->
+  <section class="section-top">
+    <div>
+      <h1>Sección superior</h1>
+      <p>Scroll para ver el efecto de transición</p>
+    </div>
+  </section>
+
+  <!-- Contenedor del efecto — el canvas vive aquí -->
+  <div class="effect-wrapper">
+    <div class="effect-sticky">
+      <canvas id="webgl"></canvas>
+    </div>
+  </div>
+
+  <!-- Sección inferior -->
+  <section class="section-bottom">
+    <div>
+      <h2>Sección inferior</h2>
+      <p>La transición ya completó</p>
+    </div>
+  </section>
+
+  <div id="debug">progress: 0.000</div>
+
+  <script type="importmap">
+  { "imports": { "three": "https://unpkg.com/three@0.164.1/build/three.module.js" } }
+  </script>
+
+  <script type="module">
+    import * as THREE from 'three';
+
+    // ── Texturas ──────────────────────────────────────────────────
+    const IMG_HERO         = "https://picsum.photos/seed/ironhill-hero/1440/1440";
+    const IMG_DISPLACEMENT = null;
+    const TRANSITION_COLOR = '#e8e0d4';
+
+    // ── Shaders ───────────────────────────────────────────────────
+    const vertexShader = `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `;
+
+    const fragmentShader = `
+      precision highp float;
+
+      uniform float time;
+      uniform float progress;
+      uniform sampler2D texture1;
+      uniform sampler2D texture2;
+      uniform vec4 resolution;
+      varying vec2 vUv;
+
+      // ── Simplex noise 3D (Ashima) ──
+      vec4 permute(vec4 x){ return mod(((x*34.0)+1.0)*x, 289.0); }
+      vec4 taylorInvSqrt(vec4 r){ return 1.79284291400159 - 0.85373472095314 * r; }
+
+      float snoise(vec3 v){
+        const vec2 C = vec2(1.0/6.0, 1.0/3.0);
+        const vec4 D = vec4(0.0, 0.5, 1.0, 2.0);
+        vec3 i  = floor(v + dot(v, C.yyy));
+        vec3 x0 = v - i + dot(i, C.xxx);
+        vec3 g = step(x0.yzx, x0.xyz);
+        vec3 l = 1.0 - g;
+        vec3 i1 = min(g.xyz, l.zxy);
+        vec3 i2 = max(g.xyz, l.zxy);
+        vec3 x1 = x0 - i1 + C.xxx;
+        vec3 x2 = x0 - i2 + C.yyy;
+        vec3 x3 = x0 - D.yyy;
+        i = mod(i, 289.0);
+        vec4 p = permute(permute(permute(
+                 i.z + vec4(0.0, i1.z, i2.z, 1.0))
+               + i.y + vec4(0.0, i1.y, i2.y, 1.0))
+               + i.x + vec4(0.0, i1.x, i2.x, 1.0));
+        float n_ = 1.0/7.0;
+        vec3 ns = n_ * D.wyz - D.xzx;
+        vec4 j = p - 49.0 * floor(p * ns.z * ns.z);
+        vec4 x_ = floor(j * ns.z);
+        vec4 y_ = floor(j - 7.0 * x_);
+        vec4 x = x_ * ns.x + ns.yyyy;
+        vec4 y = y_ * ns.x + ns.yyyy;
+        vec4 h = 1.0 - abs(x) - abs(y);
+        vec4 b0 = vec4(x.xy, y.xy);
+        vec4 b1 = vec4(x.zw, y.zw);
+        vec4 s0 = floor(b0)*2.0 + 1.0;
+        vec4 s1 = floor(b1)*2.0 + 1.0;
+        vec4 sh = -step(h, vec4(0.0));
+        vec4 a0 = b0.xzyw + s0.xzyw*sh.xxyy;
+        vec4 a1 = b1.xzyw + s1.xzyw*sh.zzww;
+        vec3 p0 = vec3(a0.xy, h.x);
+        vec3 p1 = vec3(a0.zw, h.y);
+        vec3 p2 = vec3(a1.xy, h.z);
+        vec3 p3 = vec3(a1.zw, h.w);
+        vec4 norm = taylorInvSqrt(vec4(dot(p0,p0), dot(p1,p1), dot(p2,p2), dot(p3,p3)));
+        p0 *= norm.x; p1 *= norm.y; p2 *= norm.z; p3 *= norm.w;
+        vec4 m = max(0.6 - vec4(dot(x0,x0), dot(x1,x1), dot(x2,x2), dot(x3,x3)), 0.0);
+        m = m*m;
+        return 42.0 * dot(m*m, vec4(dot(p0,x0), dot(p1,x1), dot(p2,x2), dot(p3,x3)));
+      }
+
+      float fbm(vec3 p){
+        float v = 0.0, a = 0.5, f = 1.0;
+        for(int i = 0; i < 5; i++){
+          v += a * snoise(p * f);
+          a *= 0.5;
+          f *= 2.0;
+        }
+        return v;
+      }
+
+      void main() {
+        vec2 newUV = (vUv - vec2(0.5)) * resolution.zw + vec2(0.5);
+
+        // ── Campo de ruido OMNIDIRECCIONAL (sin dependencia de vUv.y) ──
+        // Múltiples octavas combinadas → la máscara "come" la imagen
+        // desde valles de ruido primero, crestas después. Sin línea.
+        float n1 = fbm(vec3(vUv * 3.5, 0.0)) * 0.5 + 0.5;
+        float n2 = snoise(vec3(vUv * 7.0,  0.0)) * 0.5 + 0.5;
+        float n3 = snoise(vec3(vUv * 14.0, 0.0)) * 0.5 + 0.5;
+        float dissolveField = n1 * 0.55 + n2 * 0.30 + n3 * 0.15;
+
+        // Normalizar al rango [0, 1] para que el mínimo del noise sea exactamente 0
+        // → cualquier progress > 0 activa los primeros píxeles
+        dissolveField = clamp((dissolveField - 0.08) / 0.90, 0.0, 1.0);
+
+        float intpl = 1.0 - smoothstep(progress - 0.005, progress + 0.005, dissolveField);
+
+        // Sample sin zoom extremo para evitar bordes estirados
+        vec4 t1 = texture2D(texture1, clamp(newUV, 0.0, 1.0));
+        vec4 t2 = texture2D(texture2, clamp(newUV, 0.0, 1.0));
+
+        vec3 color = mix(t1.rgb, t2.rgb, intpl);
+        gl_FragColor = vec4(pow(color, vec3(0.54)), mix(t1.a, t2.a, intpl));
+      }
+    `;
+
+    // ── Setup Three.js ────────────────────────────────────────────
+    const sticky   = document.querySelector('.effect-sticky');
+    const canvas   = document.getElementById('webgl');
+    const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true });
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.setClearColor(0x000000, 0);
+    renderer.setPixelRatio(window.devicePixelRatio > 1 ? 1.5 : 1);
+
+    const scene  = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(14, 1, 0.1, 250);
+    camera.position.set(0, 0, 12);
+
+    // ── Noise texture ─────────────────────────────────────────────
+    function makeNoiseTexture(size = 512) {
+      const c = document.createElement('canvas');
+      c.width = c.height = size;
+      const ctx = c.getContext('2d');
+      const img = ctx.createImageData(size, size);
+
+      function h(xi, yi) {
+        const x = ((xi % 256) + 256) % 256;
+        const y = ((yi % 256) + 256) % 256;
+        let v = Math.sin(x * 127.1 + y * 311.7) * 43758.5453;
+        return v - Math.floor(v);
+      }
+      function noise(px, py, freq) {
+        const fx = px * freq, fy = py * freq;
+        const xi = Math.floor(fx), yi = Math.floor(fy);
+        const xf = fx - xi, yf = fy - yi;
+        const ux = xf*xf*xf*(xf*(xf*6-15)+10);
+        const uy = yf*yf*yf*(yf*(yf*6-15)+10);
+        return h(xi,yi)*(1-ux)*(1-uy) + h(xi+1,yi)*ux*(1-uy)
+             + h(xi,yi+1)*(1-ux)*uy   + h(xi+1,yi+1)*ux*uy;
+      }
+      function fbm(px, py) {
+        return noise(px,py,1.5)*0.50 + noise(px,py,3.0)*0.25
+             + noise(px,py,6.0)*0.13 + noise(px,py,12.)*0.07
+             + noise(px,py,24.)*0.05;
+      }
+      for (let y = 0; y < size; y++) {
+        for (let x = 0; x < size; x++) {
+          const n = fbm(x / size, y / size);
+          const v = Math.floor(Math.max(0, Math.min(1, n * 2.2 - 0.1)) * 255);
+          const i = (y * size + x) * 4;
+          img.data[i] = img.data[i+1] = img.data[i+2] = v;
+          img.data[i+3] = 255;
+        }
+      }
+      ctx.putImageData(img, 0, 0);
+      const t = new THREE.CanvasTexture(c);
+      t.wrapS = THREE.MirroredRepeatWrapping;
+      t.wrapT = THREE.RepeatWrapping;
+      t.minFilter = THREE.LinearMipmapLinearFilter;
+      t.magFilter = THREE.LinearFilter;
+      t.generateMipmaps = true;
+      return t;
+    }
+
+    // ── Texturas ──────────────────────────────────────────────────
+    const loader = new THREE.TextureLoader();
+    loader.crossOrigin = 'anonymous';
+
+    function solidTex(col) {
+      const c = document.createElement('canvas');
+      c.width = c.height = 1;
+      const ctx = c.getContext('2d');
+      ctx.fillStyle = col; ctx.fillRect(0, 0, 1, 1);
+      return new THREE.CanvasTexture(c);
+    }
+
+    const uniforms = {
+      time:         { value: 0 },
+      progress:     { value: 0.0 },
+      texture1:     { value: solidTex('#1a1208') },
+      texture2:     { value: solidTex(TRANSITION_COLOR) },
+      resolution:   { value: new THREE.Vector4(1, 1, 1, 1) },
+    };
+
+    loader.load(IMG_HERO, (t) => {
+      t.colorSpace = THREE.SRGBColorSpace;
+      uniforms.texture1.value = t;
+    });
+
+    const material = new THREE.ShaderMaterial({
+      uniforms, vertexShader, fragmentShader,
+      blending: THREE.NormalBlending, transparent: true, toneMapped: false,
+    });
+
+    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), material);
+    mesh.position.set(0, 0, -2);
+    scene.add(mesh);
+
+    // ── Resize ────────────────────────────────────────────────────
+    let vw, vh;
+
+    function onResize() {
+      vw = sticky.clientWidth;
+      vh = sticky.clientHeight;
+      if (vw / vh > 2) vh = vw / 2;
+
+      renderer.setSize(vw, vh);
+      camera.aspect = vw / vh;
+      camera.updateProjectionMatrix();
+      uniforms.resolution.value.set(vw, vh, 1, 1);
+
+      // Escalar el plano para llenar el sticky exactamente
+      const dist   = camera.position.z - mesh.position.z;
+      const fovRad = THREE.MathUtils.degToRad(camera.fov);
+      const h      = 2 * dist * Math.tan(fovRad / 2);
+      const w      = h * (vw / vh);
+      mesh.scale.set(w, h, 1);
+    }
+    onResize();
+    window.addEventListener('resize', onResize);
+
+    // ── Scroll → progress ─────────────────────────────────────────
+    // Fórmula exacta:
+    //   rect.top = vh   → el wrapper acaba de entrar por abajo → progress = 0
+    //   rect.top = -(wrapperHeight - vh) → wrapper terminó → progress = 1
+    //   viaje total = wrapperHeight
+    //   t = (vh - rect.top) / wrapperHeight
+    const wrapper = document.querySelector('.effect-wrapper');
+    const debug   = document.getElementById('debug');
+    let   targetProgress = 0;
+    let   smoothProgress = 0;
+    const EASING = 0.08;
+
+    // ─────────────────────────────────────────────────────────────
+    // DISSOLVE_START — fracción del viaje por el viewport en que
+    // arranca la disolución. Rango: 0.0 → 0.95
+    //
+    // Con wrapper de 100vh el viaje total es 2*vh:
+    //   0.0 → arranca cuando el contenedor entra por abajo
+    //   0.5 → arranca cuando el contenedor llena la pantalla
+    //   0.9 → arranca cuando el contenedor está saliendo por arriba
+    // ─────────────────────────────────────────────────────────────
+    const DISSOLVE_START = -0.1;
+
+    function updateProgress() {
+      const top   = wrapper.getBoundingClientRect().top;
+      const total = vh + wrapper.offsetHeight; // viaje completo por el viewport
+      const t     = (vh - top) / total;        // 0 al entrar, 1 al salir
+      const remapped = (t - DISSOLVE_START) / (1 - DISSOLVE_START);
+      targetProgress = Math.max(0, Math.min(1, remapped));
+    }
+    window.addEventListener('scroll', updateProgress, { passive: true });
+    updateProgress();
+
+    // ── Loop ──────────────────────────────────────────────────────
+    (function animate() {
+      requestAnimationFrame(animate);
+
+      // time fijo — noise estático
+      smoothProgress += EASING * (targetProgress - smoothProgress);
+      uniforms.progress.value = smoothProgress;
+
+      debug.textContent = `progress: ${smoothProgress.toFixed(3)}`;
+      renderer.render(scene, camera);
+    })();
+  </script>
+</body>
+</html>
